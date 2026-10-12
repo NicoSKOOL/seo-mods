@@ -233,7 +233,17 @@ export const register: Register = on => {
     })
     config = await loadConfig($).catch(() => null)
     const startConfig = config
-    if (startConfig !== null) $.clock.after(1, () => void refresh($, startConfig, false))
+    if (startConfig !== null) {
+      // Connectors can still be connecting when the session starts, so a
+      // failed first load is retried a few times before the error stays.
+      const retries = [5_000, 15_000, 45_000]
+      const attempt = async (n: number) => {
+        const result = await refresh($, startConfig, false)
+        const wait = retries[n]
+        if (result.kind === 'error' && wait !== undefined) $.clock.after(wait, () => void attempt(n + 1))
+      }
+      $.clock.after(1, () => void attempt(0))
+    }
 
     return next(e)
   })
