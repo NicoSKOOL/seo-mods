@@ -28,7 +28,7 @@ const RANKED = [
   { keyword: 'teeth whitening austin tx', position: 5, search_volume: 590, url: 'https://acmedental.com/blog/whitening-guide/' },
 ]
 
-function engine(on: On, writes: string[], cwd = ROOT) {
+function engine(on: On, writes: string[], cwd = ROOT, isConnected = true) {
   const store = new Map<string, unknown>()
   on('session.cwd', () => ({ value: cwd }))
   on('clock.now', () => ({ value: 1_000_000 }))
@@ -49,6 +49,7 @@ function engine(on: On, writes: string[], cwd = ROOT) {
     value: (DIRS[e.path] ?? []).map(entry => ({ ...entry, size: 0, mtimeMs: 0, isLink: false })),
   }))
   on('mcp.call', ($, e) => {
+    if (!isConnected) throw new Error(`no server ${e.server}`)
     const body =
       e.tool === 'datawise_ranked_keywords'
         ? { keywords: RANKED }
@@ -185,4 +186,19 @@ test('matches a keyword whose words all appear in a longer page title', () => {
   expect(isContained('track ai visibility', 'How to Track AI Visibility Without Guessing')).toBe(true)
   expect(isContained('seo', 'Local SEO Guide')).toBe(false)
   expect(isContained('rank tracking tools', 'Complete Guide to Rank Tracking')).toBe(false)
+})
+
+test('says plainly when DataWise is not connected instead of claiming Search Console was checked', async ($, on) => {
+  const session = mock.session(on)
+  engine(on, [], ROOT, false)
+  on('tool.list', () => ({ value: [] }) as never)
+  on('command.register', () => ({ value: undefined }))
+  on('session.start', ($, e) => ({ cwd: e.cwd }) as never)
+  await $.session.start({ source: 'startup', cwd: ROOT } as never)
+  const answer = await $.command.run({ command: 'cannibal', args: 'porcelain veneers austin' } as never)
+  await $.tool.call(write('/site/src/content/services/veneers.md', '---\nkeyword: porcelain veneers austin\n---\nBody'))
+
+  expect((answer as { text?: string }).text).toMatch(/no overlap\. Checked 2 pages\. Safe to create\. Note: DataWise is not connected/)
+  const lines = session.appended().map(row => (row.message.content as { text: string }[])[0]?.text ?? '')
+  expect(lines.at(-1)).toMatch(/No overlap with your pages \(DataWise is not connected/)
 })

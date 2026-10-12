@@ -123,3 +123,27 @@ test('/pulse loads a client and the band shows its numbers on every surface', as
     }
   }
 })
+
+test('finds DataWise when it was added under another name with claude mcp add', async ($, on) => {
+  const store = new Map<string, unknown>()
+  on('session.cwd', () => ({ value: '/elsewhere' }))
+  on('clock.now', () => ({ value: 1_000_000 }))
+  on('store.get', ($, e) => ({ value: store.get(e.key) }))
+  on('store.set', ($, e) => {
+    store.set(e.key, e.value)
+    return { value: undefined }
+  })
+  on('fs.exists', () => ({ value: false }))
+  on('tool.list', () => ({ value: [{ name: 'mcp__datawise__datawise_search_console', description: '', mcp: true }] }) as never)
+  on('mcp.call', ($, e) => {
+    if (e.server !== 'datawise') throw new Error(`no server ${e.server}`)
+    const body = RESPONSES[String(e.args.action ?? e.tool)]
+    return { value: { content: [{ type: 'text', text: JSON.stringify(body) }], isError: false } }
+  })
+  on('command.register', () => ({ value: undefined }))
+  on('session.start', ($, e) => ({ cwd: e.cwd }) as never)
+  await $.session.start({ source: 'startup', cwd: '/elsewhere' } as never)
+  const answer = await $.command.run({ command: 'pulse', args: 'acmedental.com' } as never)
+
+  expect((answer as { text?: string }).text).toMatch(/clicks 7d 84/)
+})

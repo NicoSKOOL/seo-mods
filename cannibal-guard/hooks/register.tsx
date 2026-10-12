@@ -3,8 +3,8 @@ import type { EngineInterface, Register } from 'claude-code'
 
 import type { CannibalCheck, CannibalClash } from '../types'
 
-// The DataWise connector's name as /mcp lists it. A project can override it
-// with "datawiseServer" in .seo-client.json.
+// The DataWise connector's usual name when connected through claude.ai. Others
+// are found by datawiseServer; "datawiseServer" in .seo-client.json overrides.
 const DEFAULT_SERVER = 'claude.ai DataWise SEO'
 const CONFIG_FILE = '.seo-client.json'
 const MAX_CONFIG_DEPTH = 12
@@ -18,7 +18,7 @@ const SIMILARITY = 0.6
 type Row = Record<string, any>
 type Config = {
   domain: string | null
-  server: string
+  server: string | undefined
   contentDirs: string[]
   minImpressions: number
   useRankedKeywords: boolean
@@ -91,7 +91,41 @@ export const isOverridden = (content: string) => /\bcannibali[sz]ation\s*:\s*["'
 const bareDomain = (url: string) =>
   url.toLowerCase().replace(/^sc-domain:/, '').replace(/^https?:\/\//, '').replace(/^www\./, '').replace(/[/?#].*$/, '')
 
-async function datawise($: EngineInterface, server: string, tool: string, args: Row): Promise<Row> {
+const NOT_CONNECTED =
+  'DataWise is not connected. Connect it in Claude (Settings > Connectors), or run: claude mcp add --transport http datawise https://mcp.datawiseseo.com/mcp'
+
+// The DataWise connector's name, found once per session.
+let resolvedServer: string | null = null
+
+/**
+ * The name DataWise is connected under: the one .seo-client.json names, else
+ * whichever connected server serves datawise_search_console (claude.ai
+ * connector, or one added with `claude mcp add`), checked with a free call.
+ */
+async function datawiseServer($: EngineInterface, configured: string | undefined): Promise<string> {
+  if (configured) return configured
+  if (resolvedServer !== null) return resolvedServer
+  const candidates: string[] = []
+  const tools = await $.tool.list().catch(() => [])
+  for (const tool of tools) {
+    const prefix = tool.name.match(/^mcp__(.+)__datawise_search_console$/)?.[1]
+    if (prefix === undefined) continue
+    if (prefix.startsWith('claude_ai_')) candidates.push(`claude.ai ${prefix.slice('claude_ai_'.length).replace(/_/g, ' ')}`)
+    candidates.push(prefix)
+  }
+  candidates.push(DEFAULT_SERVER, 'datawise', 'DataWise', 'datawise-seo')
+  for (const name of [...new Set(candidates)]) {
+    const result = await $.mcp.call(name, 'datawise_search_console', { action: 'list_properties' }).catch(() => null)
+    if (result !== null && !result.isError) {
+      resolvedServer = name
+      return name
+    }
+  }
+  throw new Error(NOT_CONNECTED)
+}
+
+async function datawise($: EngineInterface, configured: string | undefined, tool: string, args: Row): Promise<Row> {
+  const server = await datawiseServer($, configured)
   const result = await $.mcp.call(server, tool, args)
   const text = result.content.find(block => block.type === 'text')?.text ?? ''
   if (result.isError) throw new Error(`${tool}: ${text.slice(0, 200)}`)
@@ -128,7 +162,7 @@ async function loadConfig($: EngineInterface): Promise<Config & { dir: string | 
   return {
     dir: found?.dir ?? null,
     domain: typeof raw.domain === 'string' && raw.domain !== '' ? bareDomain(raw.domain) : null,
-    server: raw.datawiseServer ?? DEFAULT_SERVER,
+    server: raw.datawiseServer,
     contentDirs: Array.isArray(raw.contentDirs) ? raw.contentDirs : DEFAULT_CONTENT_DIRS,
     minImpressions: raw.cannibalization?.minImpressions ?? 20,
     useRankedKeywords: raw.cannibalization?.rankedKeywords ?? true,
@@ -162,12 +196,16 @@ async function indexLocalPages($: EngineInterface, roots: string[], dirs: string
 }
 
 /** Search Console queries and DataForSEO ranked keywords, cached once a day per domain. */
-async function searchData($: EngineInterface, config: Config): Promise<{ queries: Row[]; ranked: Row[] }> {
+type SearchData = { queries: Row[]; ranked: Row[]; problem: string | null }
+
+async function searchData($: EngineInterface, config: Config): Promise<SearchData> {
   const domain = config.domain
-  if (domain === null) return { queries: [], ranked: [] }
-  const cacheKey = `search:v2:${domain}`
-  const cached = (await $.store.get(cacheKey)) as { at: number; queries: Row[]; ranked: Row[] } | undefined
+  if (domain === null) return { queries: [], ranked: [], problem: 'no .seo-client.json with a domain, so only your pages were checked' }
+  const cacheKey = `search:v3:${domain}`
+  const cached = (await $.store.get(cacheKey)) as ({ at: number } & SearchData) | undefined
   if (cached !== undefined && (await $.clock.now()) - cached.at < DAY_MS) return cached
+
+  let problem: string | null = null
 
   let queries: Row[] = []
   try {
@@ -184,9 +222,13 @@ async function searchData($: EngineInterface, config: Config): Promise<{ queries
         limit: 200,
       })
       queries = result.queries?.rows ?? []
+    } else {
+      problem = `no Search Console property for ${domain} in DataWise, so Search Console was not checked`
     }
-  } catch {
-    // No Search Console data: the local check and ranked keywords still run.
+  } catch (error) {
+    // The local check still runs; the verdict says what was not checked.
+    const message = String((error as Error).message ?? error)
+    problem = message === NOT_CONNECTED ? NOT_CONNECTED : `DataWise could not be reached (${message.slice(0, 120)}), so Search Console was not checked`
   }
 
   let ranked: Row[] = []
@@ -204,8 +246,9 @@ async function searchData($: EngineInterface, config: Config): Promise<{ queries
     }
   }
 
-  const fresh = { at: await $.clock.now(), queries, ranked }
-  await $.store.set(cacheKey, fresh)
+  const fresh = { at: await $.clock.now(), queries, ranked, problem }
+  // A failed lookup is not cached, so the next check tries DataWise again.
+  if (problem === null) await $.store.set(cacheKey, fresh)
 
   return fresh
 }
@@ -280,7 +323,7 @@ async function check($: EngineInterface, keyword: string, source: CannibalCheck[
     localIndex = { key, pages: await indexLocalPages($, roots, config.contentDirs) }
   }
   $.ui.status(`Cannibalization Guard: checking "${keyword}"`)
-  const { queries, ranked } = await searchData($, config)
+  const { queries, ranked, problem } = await searchData($, config)
   $.ui.status(undefined)
 
   return {
@@ -291,6 +334,7 @@ async function check($: EngineInterface, keyword: string, source: CannibalCheck[
     pagesScanned: localIndex.pages.length,
     queriesChecked: queries.length,
     rankedChecked: ranked.length,
+    problem,
     clashes: findClashes(keyword, page ?? '', localIndex.pages, queries, ranked, config.minImpressions),
   }
 }
@@ -298,8 +342,9 @@ async function check($: EngineInterface, keyword: string, source: CannibalCheck[
 
 export function summarizeCheck(check: CannibalCheck): string {
   const head = `Cannibalization check for "${check.keyword}"${check.page ? ` (${shortPath(check.page)})` : ''}: `
+  const caveat = check.problem ? ` Note: ${check.problem}.` : ''
   if (check.clashes.length === 0) {
-    return `${head}no overlap. Checked ${check.pagesScanned} pages${check.domain ? `, ${check.queriesChecked} Search Console queries and ${check.rankedChecked} ranked keywords for ${check.domain}` : ''}. Safe to create.`
+    return `${head}no overlap. Checked ${check.pagesScanned} pages${check.problem === null ? `, ${check.queriesChecked} Search Console queries and ${check.rankedChecked} ranked keywords for ${check.domain}` : ''}. Safe to create.${caveat}`
   }
   const lines = check.clashes.map(clash =>
     clash.source === 'local'
@@ -308,7 +353,7 @@ export function summarizeCheck(check: CannibalCheck): string {
         ? `- Search Console: "${clash.query}" ${clash.impressions} impressions, ${clash.clicks} clicks, position ${clash.position}`
         : `- ${clash.url} ranks #${clash.position} for "${clash.keyword}" (${clash.volume}/mo)`,
   )
-  return [`${head}already covered. Improve the existing page instead of creating a new one.`, ...lines].join('\n')
+  return [`${head}already covered. Improve the existing page instead of creating a new one.`, ...lines, ...(caveat ? [caveat.trim()] : [])].join('\n')
 }
 
 export const register: Register = on => {
@@ -394,9 +439,10 @@ export const register: Register = on => {
         <Box marginTop={isSafe ? 0 : 1}>
           <Text color="subtle">
             Checked {result.pagesScanned} pages
-            {result.domain ? ` · ${result.queriesChecked} Search Console queries · ${result.rankedChecked} ranked keywords` : ''}
+            {result.problem === null ? ` · ${result.queriesChecked} Search Console queries · ${result.rankedChecked} ranked keywords` : ''}
           </Text>
         </Box>
+        {result.problem !== null && <Text color="warning">! {result.problem}</Text>}
       </Box>
     )
   })
@@ -423,7 +469,7 @@ export const register: Register = on => {
     const written = await next(e)
     if (!('deny' in written && written.deny !== undefined)) {
       localIndex?.pages.push({ path, keyword })
-      const checked = result.domain !== null ? `your pages and ${result.domain}'s Search Console` : 'your pages (add .seo-client.json for Search Console)'
+      const checked = result.problem === null ? `your pages and ${result.domain}'s Search Console` : `your pages (${result.problem})`
       await notice($, `✓ Cannibalization Guard: ${name} targets "${keyword}"${result.source === 'title' ? ' (from its title, add a keyword: line to be exact)' : ''}. No overlap with ${checked}.`)
     }
 

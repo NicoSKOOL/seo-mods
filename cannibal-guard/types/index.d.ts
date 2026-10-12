@@ -13,6 +13,8 @@ export type CannibalCheck = {
   pagesScanned: number
   queriesChecked: number
   rankedChecked: number
+  /** What could not be checked (no config, DataWise not connected), or null. */
+  problem: string | null
   clashes: CannibalClash[]
 }
 

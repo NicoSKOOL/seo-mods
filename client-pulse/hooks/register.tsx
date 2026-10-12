@@ -3,8 +3,8 @@ import type { EngineInterface, Register } from 'claude-code'
 
 import type { Pulse, PulseStatus } from '../types'
 
-// The DataWise connector's name as /mcp lists it. A project can override it
-// with "datawiseServer" in .seo-client.json.
+// The DataWise connector's usual name when connected through claude.ai. Others
+// are found by datawiseServer; "datawiseServer" in .seo-client.json overrides.
 const DEFAULT_SERVER = 'claude.ai DataWise SEO'
 const MAX_AGE_MS = 6 * 60 * 60 * 1000
 
@@ -32,7 +32,7 @@ async function findConfig($: EngineInterface): Promise<FoundConfig | null> {
   return null
 }
 
-type Config = { domain: string; server: string }
+type Config = { domain: string; server: string | undefined }
 type Row = Record<string, any>
 
 export function bareDomain(url: string): string {
@@ -112,7 +112,41 @@ export function pickProperty(properties: Row[], domain: string): Row | undefined
     })[0]
 }
 
-async function datawise($: EngineInterface, server: string, tool: string, args: Row): Promise<Row> {
+const NOT_CONNECTED =
+  'DataWise is not connected. Connect it in Claude (Settings > Connectors), or run: claude mcp add --transport http datawise https://mcp.datawiseseo.com/mcp'
+
+// The DataWise connector's name, found once per session.
+let resolvedServer: string | null = null
+
+/**
+ * The name DataWise is connected under: the one .seo-client.json names, else
+ * whichever connected server serves datawise_search_console (claude.ai
+ * connector, or one added with `claude mcp add`), checked with a free call.
+ */
+async function datawiseServer($: EngineInterface, configured: string | undefined): Promise<string> {
+  if (configured) return configured
+  if (resolvedServer !== null) return resolvedServer
+  const candidates: string[] = []
+  const tools = await $.tool.list().catch(() => [])
+  for (const tool of tools) {
+    const prefix = tool.name.match(/^mcp__(.+)__datawise_search_console$/)?.[1]
+    if (prefix === undefined) continue
+    if (prefix.startsWith('claude_ai_')) candidates.push(`claude.ai ${prefix.slice('claude_ai_'.length).replace(/_/g, ' ')}`)
+    candidates.push(prefix)
+  }
+  candidates.push(DEFAULT_SERVER, 'datawise', 'DataWise', 'datawise-seo')
+  for (const name of [...new Set(candidates)]) {
+    const result = await $.mcp.call(name, 'datawise_search_console', { action: 'list_properties' }).catch(() => null)
+    if (result !== null && !result.isError) {
+      resolvedServer = name
+      return name
+    }
+  }
+  throw new Error(NOT_CONNECTED)
+}
+
+async function datawise($: EngineInterface, configured: string | undefined, tool: string, args: Row): Promise<Row> {
+  const server = await datawiseServer($, configured)
   const result = await $.mcp.call(server, tool, args)
   const text = result.content.find(block => block.type === 'text')?.text ?? ''
   if (result.isError) throw new Error(`${tool}: ${text.slice(0, 200)}`)
@@ -125,7 +159,7 @@ async function loadConfig($: EngineInterface): Promise<Config | null> {
   const domain = found?.raw.domain
   if (typeof domain !== 'string' || domain === '') return null
 
-  return { domain: bareDomain(domain), server: found!.raw.datawiseServer ?? DEFAULT_SERVER }
+  return { domain: bareDomain(domain), server: found!.raw.datawiseServer }
 }
 
 async function fetchPulse($: EngineInterface, config: Config): Promise<Pulse> {
@@ -270,7 +304,7 @@ export const register: Register = on => {
   on('command.run', { command: 'pulse' }, async ($, e) => {
     const domain = e.args.trim()
     if (domain !== '') {
-      config = { domain: bareDomain(domain), server: config?.server ?? DEFAULT_SERVER }
+      config = { domain: bareDomain(domain), server: config?.server }
     }
     if (config === null) {
       return { text: `Client Pulse: no client here. Add ${CONFIG_FILE} with {"domain": "example.com"} or run /pulse example.com` }

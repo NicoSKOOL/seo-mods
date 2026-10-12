@@ -10,9 +10,17 @@ Client Pulse and Cannibalization Guard read their data from [DataWise SEO](https
 
 ## Requirements
 
-- **Claude Code:** a recent version (mods are new; run `claude update`).
-- **DataWise SEO:** connected in Claude, with your client's Search Console property synced.
-- **DataForSEO (optional):** the Guard's "which URL already ranks" lookup uses ranked keywords through DataWise, about one call per domain per day. [Get DataForSEO here](https://app.dataforseo.com/?aff=182182).
+All you need is **Claude Code** and **DataWise SEO**.
+
+- **Claude Code:** a recent version (mods are new, so run `claude update`). Mods run in Claude Code sessions in the terminal, cmux, VS Code or the desktop app's Code tab, not in regular claude.ai chats.
+- **DataWise SEO**, connected to Claude in either of these ways (the mods find it under either name):
+  - claude.ai: Settings > Connectors > add DataWise
+  - Claude Code: `claude mcp add --transport http datawise https://mcp.datawiseseo.com/mcp`
+- **Search Console connected inside DataWise** for the site you work on. Rank tracking and AI visibility projects in DataWise add more numbers to Client Pulse, but they're optional.
+
+Nothing else: no API keys to paste, and no separate DataForSEO account (the "which URL already ranks" lookup runs through DataWise, whose market data comes from [DataForSEO](https://app.dataforseo.com/?aff=182182)). The **Slop Filter** needs no data at all and works on its own.
+
+If DataWise isn't connected, the mods say so instead of failing silently: Client Pulse shows how to connect it, and the Guard still checks your own pages and notes that Search Console wasn't checked.
 
 ## Install
 
@@ -42,7 +50,7 @@ Optional fields:
 | `contentDirs` | Folders holding your pages (default: `src/content`, `src/pages`, `content`, `pages`) |
 | `cannibalization.minImpressions` | Search Console impressions before a keyword counts as taken (default 20) |
 | `cannibalization.rankedKeywords` | `false` to skip the DataForSEO lookup |
-| `datawiseServer` | The DataWise connector's name if `/mcp` shows a different one (default `claude.ai DataWise SEO`) |
+| `datawiseServer` | Force a DataWise connector name (normally found automatically) |
 
 ## Using Client Pulse
 
