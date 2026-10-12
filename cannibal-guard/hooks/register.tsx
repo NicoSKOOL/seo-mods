@@ -1,4 +1,7 @@
+import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
+
+import type { CannibalCheck, CannibalClash } from '../types'
 
 // The DataWise connector's name as /mcp lists it. A project can override it
 // with "datawiseServer" in .seo-client.json.
@@ -23,10 +26,9 @@ type Config = {
   languageCode?: string
 }
 type LocalPage = { path: string; keyword: string }
-type Clash =
-  | { source: 'local'; path: string; keyword: string }
-  | { source: 'search-console'; query: string; impressions: number; clicks: number; position: number }
-  | { source: 'ranked'; keyword: string; url: string; position: number; volume: number }
+type Clash = CannibalClash
+
+const checks = atom({ plugin: 'cannibal-guard', key: 'checks' } as const, {} as Record<string, CannibalCheck>)
 
 const STOPWORDS = new Set(
   'a an the in on at for of to and or near me best top my your with by from de la el los las en y o para del al con por cerca mejor'.split(' '),
@@ -71,6 +73,17 @@ export function titleKeyword(content: string): string | null {
   if (!title) return null
   const main = title.split(/\s[:|–-]\s|:\s/)[0]?.trim()
   return main && main.length >= 4 ? main : null
+}
+
+/**
+ * Whether every word of a 2+ word keyword appears in a page's keyword or title
+ * ("track ai visibility" in "How to Track AI Visibility Without Guessing").
+ */
+export function isContained(keyword: string, pageKeyword: string): boolean {
+  const words = tokens(keyword)
+  if (words.size < 2) return false
+  const page = tokens(pageKeyword)
+  return [...words].every(word => page.has(word))
 }
 
 export const isOverridden = (content: string) => /\bcannibali[sz]ation\s*:\s*["']?ok\b/i.test(content.slice(0, 4000))
@@ -140,7 +153,8 @@ async function indexLocalPages($: EngineInterface, roots: string[], dirs: string
   for (const root of roots) for (const dir of dirs) await walk($, `${root}/${dir}`, files)
   const pages: LocalPage[] = []
   for (const path of files) {
-    const keyword = targetKeyword(await $.fs.read(path).catch(() => ''))
+    const content = await $.fs.read(path).catch(() => '')
+    const keyword = targetKeyword(content) ?? titleKeyword(content)
     if (keyword !== null) pages.push({ path, keyword })
   }
 
@@ -205,7 +219,7 @@ export function findClashes(
   minImpressions: number,
 ): Clash[] {
   const local: Clash[] = pages
-    .filter(page => page.path !== newPath && similarity(keyword, page.keyword) >= SIMILARITY)
+    .filter(page => page.path !== newPath && (similarity(keyword, page.keyword) >= SIMILARITY || isContained(keyword, page.keyword)))
     .map(page => ({ source: 'local', path: page.path, keyword: page.keyword }))
 
   const matchedQueries = queries.filter(row => similarity(keyword, row.query) >= SIMILARITY)
@@ -251,8 +265,141 @@ export function explain(keyword: string, newPath: string, clashes: Clash[], root
   ].join('\n')
 }
 
+const shortPath = (path: string) => path.split('/').slice(-2).join('/')
+
+// The site's pages and their keywords, read once per session (a module reload starts over).
+let localIndex: { key: string; pages: LocalPage[] } | null = null
+
+/** Runs every check for a keyword: the site's own pages, Search Console and ranked keywords. */
+async function check($: EngineInterface, keyword: string, source: CannibalCheck['source'], page: string | null): Promise<CannibalCheck> {
+  const cwd = await $.session.cwd()
+  const config = await loadConfig($)
+  const roots = [cwd, ...(config.dir !== null && config.dir !== cwd ? [config.dir] : [])]
+  const key = roots.join('|')
+  if (localIndex === null || localIndex.key !== key) {
+    localIndex = { key, pages: await indexLocalPages($, roots, config.contentDirs) }
+  }
+  $.ui.status(`Cannibalization Guard: checking "${keyword}"`)
+  const { queries, ranked } = await searchData($, config)
+  $.ui.status(undefined)
+
+  return {
+    keyword,
+    source,
+    page,
+    domain: config.domain,
+    pagesScanned: localIndex.pages.length,
+    queriesChecked: queries.length,
+    rankedChecked: ranked.length,
+    clashes: findClashes(keyword, page ?? '', localIndex.pages, queries, ranked, config.minImpressions),
+  }
+}
+
+
+export function summarizeCheck(check: CannibalCheck): string {
+  const head = `Cannibalization check for "${check.keyword}"${check.page ? ` (${shortPath(check.page)})` : ''}: `
+  if (check.clashes.length === 0) {
+    return `${head}no overlap. Checked ${check.pagesScanned} pages${check.domain ? `, ${check.queriesChecked} Search Console queries and ${check.rankedChecked} ranked keywords for ${check.domain}` : ''}. Safe to create.`
+  }
+  const lines = check.clashes.map(clash =>
+    clash.source === 'local'
+      ? `- Page ${shortPath(clash.path)} targets "${clash.keyword}"`
+      : clash.source === 'search-console'
+        ? `- Search Console: "${clash.query}" ${clash.impressions} impressions, ${clash.clicks} clicks, position ${clash.position}`
+        : `- ${clash.url} ranks #${clash.position} for "${clash.keyword}" (${clash.volume}/mo)`,
+  )
+  return [`${head}already covered. Improve the existing page instead of creating a new one.`, ...lines].join('\n')
+}
+
 export const register: Register = on => {
-  let localIndex: { key: string; pages: LocalPage[] } | null = null
+  on('session.start', async ($, e, next) => {
+    await $.command.register({
+      name: 'cannibal',
+      description: 'Cannibalization Guard: check a keyword or a page file against your pages and Search Console',
+      argumentHint: '<keyword or page path>',
+    })
+    return next(e)
+  })
+
+  on('command.run', { command: 'cannibal' }, async ($, e) => {
+    const input = e.args.trim().replace(/^["']|["']$/g, '')
+    if (input === '') return { text: 'Usage: /cannibal emergency dentist austin, or /cannibal src/content/blog/post.mdx' }
+
+    let keyword = input
+    let source: CannibalCheck['source'] = 'typed'
+    let page: string | null = null
+    if (PAGE_FILE.test(input)) {
+      const path = input.startsWith('/') ? input : `${await $.session.cwd()}/${input}`
+      const content = await $.fs.read(path).catch(() => null)
+      if (content === null) return { text: `Cannibalization check: could not read ${input}` }
+      const declared = targetKeyword(content)
+      const found = declared ?? titleKeyword(content)
+      if (found === null) return { text: `Cannibalization check: ${input} has no keyword: line or title` }
+      keyword = found
+      source = declared !== null ? 'keyword' : 'title'
+      page = path
+    }
+
+    const result = await check($, keyword, source, page)
+    await update($, checks, all => ({ ...all, [e.args]: result }))
+
+    return { text: summarizeCheck(result) }
+  })
+
+  on('ui.render', { component: 'CommandOutput', props: { command: 'cannibal' } }, async ($, e, next) => {
+    const result = (await read($, checks))[e.props.args]
+    if (result === undefined || e.props.isErrored) return next(e)
+
+    const { Box, Text } = $.ui.resolve(e)
+    const isSafe = result.clashes.length === 0
+    const row = (key: string, label: string, body: unknown) => (
+      <Box key={key}>
+        <Box minWidth={18}>
+          <Text color="subtle">{label}</Text>
+        </Box>
+        <Text wrap="truncate-end">{body as never}</Text>
+      </Box>
+    )
+    const fromLabel = result.source === 'title' ? 'from the page title' : result.source === 'keyword' ? 'from its keyword line' : 'typed'
+
+    return (
+      <Box flexDirection="column" borderStyle="round" borderColor={isSafe ? 'success' : 'error'} paddingX={1}>
+        <Box justifyContent="space-between">
+          <Text>
+            <Text color="claude">◆ </Text>
+            <Text bold>Cannibalization check </Text>
+            <Text>"{result.keyword}"</Text>
+            <Text color="subtle"> {fromLabel}</Text>
+          </Text>
+          <Text color="subtle">{result.domain ?? 'no .seo-client.json'}</Text>
+        </Box>
+        <Box marginTop={1}>
+          <Text bold color={isSafe ? 'success' : 'error'}>
+            {isSafe ? '✓ SAFE TO CREATE' : `✗ ALREADY COVERED (${result.clashes.length})`}
+          </Text>
+        </Box>
+        {result.clashes.map((clash, i) =>
+          clash.source === 'local'
+            ? row(`c${i}`, 'Your page', <Text><Text bold>{shortPath(clash.path)}</Text><Text color="subtle"> targets "{clash.keyword}"</Text></Text>)
+            : clash.source === 'search-console'
+              ? row(`c${i}`, 'Search Console', <Text>"{clash.query}" <Text bold>{clash.impressions.toLocaleString('en-US')}</Text><Text color="subtle"> impressions · {clash.clicks} clicks · position {clash.position}</Text></Text>)
+              : row(`c${i}`, 'Ranking URL', <Text><Text bold>{clash.url.replace(/^https?:\/\/(www\.)?/, '')}</Text><Text color="subtle"> #{clash.position} for "{clash.keyword}" · {clash.volume}/mo</Text></Text>),
+        )}
+        {!isSafe && (
+          <Text>
+            <Text color="suggestion">→ </Text>
+            Improve the existing page instead of creating a new one.
+          </Text>
+        )}
+        <Box marginTop={isSafe ? 0 : 1}>
+          <Text color="subtle">
+            Checked {result.pagesScanned} pages
+            {result.domain ? ` · ${result.queriesChecked} Search Console queries · ${result.rankedChecked} ranked keywords` : ''}
+          </Text>
+        </Box>
+      </Box>
+    )
+  })
 
   on('tool.call', { tool: 'Write' }, async ($, e, next) => {
     const path = e.file_path
@@ -260,37 +407,26 @@ export const register: Register = on => {
     const declared = targetKeyword(e.content)
     const keyword = declared ?? titleKeyword(e.content)
     if (keyword === null) return next(e)
-    const source = declared !== null ? 'keyword' : 'title'
 
+    const result = await check($, keyword, declared !== null ? 'keyword' : 'title', path)
     const cwd = await $.session.cwd()
-    const config = await loadConfig($)
-    const roots = [cwd, ...(config.dir !== null && config.dir !== cwd ? [config.dir] : [])]
-    const key = roots.join('|')
-    if (localIndex === null || localIndex.key !== key) {
-      localIndex = { key, pages: await indexLocalPages($, roots, config.contentDirs) }
-    }
-    $.ui.status(`Cannibalization Guard: checking "${keyword}"`)
-    const { queries, ranked } = await searchData($, config)
-    $.ui.status(undefined)
-
-    const name = path.split('/').slice(-2).join('/')
-    const clashes = findClashes(keyword, path, localIndex.pages, queries, ranked, config.minImpressions)
-    if (clashes.length > 0) {
+    const name = shortPath(path)
+    if (result.clashes.length > 0) {
       $.ui.toast(`Cannibalization Guard: "${keyword}" is already covered. Claude was told to improve the existing page.`)
-      const first = clashes[0]!
+      const first = result.clashes[0]!
       const where =
-        first.source === 'local' ? first.path.split('/').slice(-2).join('/') : first.source === 'ranked' ? first.url : `"${first.query}" in Search Console`
-      await notice($, `✗ Cannibalization Guard blocked ${name}: "${keyword}" is already covered by ${where}${clashes.length > 1 ? ` (+${clashes.length - 1} more)` : ''}`)
-      return { deny: explain(keyword, path, clashes, cwd) }
+        first.source === 'local' ? shortPath(first.path) : first.source === 'ranked' ? first.url : `"${first.query}" in Search Console`
+      await notice($, `✗ Cannibalization Guard blocked ${name}: "${keyword}" is already covered by ${where}${result.clashes.length > 1 ? ` (+${result.clashes.length - 1} more)` : ''}`)
+      return { deny: explain(keyword, path, result.clashes, cwd) }
     }
 
-    const result = await next(e)
-    if (!('deny' in result && result.deny !== undefined)) {
-      localIndex.pages.push({ path, keyword })
-      const checked = config.domain !== null ? `your pages and ${config.domain}'s Search Console` : 'your pages (add .seo-client.json for Search Console)'
-      await notice($, `✓ Cannibalization Guard: ${name} targets "${keyword}"${source === 'title' ? ' (from its title, add a keyword: line to be exact)' : ''}. No overlap with ${checked}.`)
+    const written = await next(e)
+    if (!('deny' in written && written.deny !== undefined)) {
+      localIndex?.pages.push({ path, keyword })
+      const checked = result.domain !== null ? `your pages and ${result.domain}'s Search Console` : 'your pages (add .seo-client.json for Search Console)'
+      await notice($, `✓ Cannibalization Guard: ${name} targets "${keyword}"${result.source === 'title' ? ' (from its title, add a keyword: line to be exact)' : ''}. No overlap with ${checked}.`)
     }
 
-    return result
+    return written
   })
 }

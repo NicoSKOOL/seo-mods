@@ -6,5 +6,6 @@
     "name": "Nico Gorrono",
     "url": "https://www.airankingskool.com"
   },
-  "homepage": "https://github.com/NicoSKOOL/seo-mods"
+  "homepage": "https://github.com/NicoSKOOL/seo-mods",
+  "types": "./types/index.d.ts"
 }

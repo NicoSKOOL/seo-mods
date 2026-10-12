@@ -54,7 +54,7 @@ Open Claude Code in the client project and the band appears. Data is cached for 
 
 ## Using Cannibalization Guard
 
-The Guard checks new pages that declare a target keyword, in any of these forms:
+The Guard checks every new page Claude creates (edits to existing pages are left alone). It reads the page's target keyword from any of these, falling back to the page title:
 
 ```
 ---
@@ -67,6 +67,15 @@ keyword: emergency dentist austin
 Add this line to your project's CLAUDE.md so every new page gets one:
 
 > Every new page gets a `keyword:` field in its frontmatter with its primary target keyword.
+
+Check any keyword or page on demand, with no page being written:
+
+```
+/cannibal emergency dentist austin
+/cannibal src/content/blog/my-draft.mdx
+```
+
+It draws a card in the transcript: green "safe to create", or red "already covered" with the pages, Search Console queries and ranking URLs that overlap.
 
 When the Guard blocks a page, Claude explains what already covers the keyword. If you still want the new page, tell Claude, and it adds `cannibalization: ok` to the frontmatter.
 

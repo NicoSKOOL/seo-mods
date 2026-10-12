@@ -1,7 +1,7 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
-import { similarity, targetKeyword, titleKeyword } from '../hooks/register.ts'
+import { isContained, similarity, targetKeyword, titleKeyword } from '../hooks/register.tsx'
 
 const ROOT = '/site'
 
@@ -135,4 +135,54 @@ test('finds the config above a subfolder session and writes a visible verdict', 
   const lines = notices(session)
   expect(lines[0]).toMatch(/^✗ Cannibalization Guard blocked blog\/er\.md/)
   expect(lines[1]).toMatch(/^✓ Cannibalization Guard: blog\/veneers\.md targets "porcelain veneers austin"\. No overlap with your pages and acmedental\.com/)
+})
+
+test('/cannibal checks a keyword and draws a verdict card on terminal and desktop', async ($, on) => {
+  engine(on, [])
+  on('command.register', () => ({ value: undefined }))
+  on('session.start', ($, e) => ({ cwd: e.cwd }) as never)
+  await $.session.start({ source: 'startup', cwd: ROOT } as never)
+
+  const covered = await $.command.run({ command: 'cannibal', args: 'teeth whitening austin' } as never)
+  const safe = await $.command.run({ command: 'cannibal', args: 'porcelain veneers austin' } as never)
+  expect((covered as { text?: string }).text).toMatch(/already covered/)
+  expect((covered as { text?: string }).text).toMatch(/340 impressions/)
+  expect((safe as { text?: string }).text).toMatch(/no overlap/)
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const card = await $.ui.mount({
+      plugin: 'cannibal-guard',
+      surface,
+      component: 'CommandOutput',
+      props: { command: 'cannibal', args: 'teeth whitening austin', text: '', isErrored: false },
+    } as never)
+    expect(await card.find({ type: 'Text', text: /ALREADY COVERED/ })).toBeDefined()
+    expect(await card.find({ type: 'Text', text: /blog\/whitening-guide/ })).toBeDefined()
+    await card.unmount()
+
+    const ok = await $.ui.mount({
+      plugin: 'cannibal-guard',
+      surface,
+      component: 'CommandOutput',
+      props: { command: 'cannibal', args: 'porcelain veneers austin', text: '', isErrored: false },
+    } as never)
+    expect(await ok.find({ type: 'Text', text: /SAFE TO CREATE/ })).toBeDefined()
+    await ok.unmount()
+  }
+})
+
+test('/cannibal reads the keyword from a page file', async ($, on) => {
+  engine(on, [])
+  on('command.register', () => ({ value: undefined }))
+  on('session.start', ($, e) => ({ cwd: e.cwd }) as never)
+  await $.session.start({ source: 'startup', cwd: ROOT } as never)
+  const answer = await $.command.run({ command: 'cannibal', args: 'src/content/services/implants.md' } as never)
+
+  expect((answer as { text?: string }).text).toMatch(/"dental implants austin" \(services\/implants\.md\): no overlap/)
+})
+
+test('matches a keyword whose words all appear in a longer page title', () => {
+  expect(isContained('track ai visibility', 'How to Track AI Visibility Without Guessing')).toBe(true)
+  expect(isContained('seo', 'Local SEO Guide')).toBe(false)
+  expect(isContained('rank tracking tools', 'Complete Guide to Rank Tracking')).toBe(false)
 })
