@@ -4,6 +4,7 @@ import type { EngineInterface, Register } from 'claude-code'
 // with "datawiseServer" in .seo-client.json.
 const DEFAULT_SERVER = 'claude.ai DataWise SEO'
 const CONFIG_FILE = '.seo-client.json'
+const MAX_CONFIG_DEPTH = 12
 const DEFAULT_CONTENT_DIRS = ['src/content', 'src/pages', 'content', 'pages']
 const PAGE_FILE = /\.(md|mdx|astro|html)$/i
 const SKIP_DIRS = new Set(['node_modules', 'dist', 'build', '.git', '.astro', '.next', '.wrangler'])
@@ -63,6 +64,15 @@ export function targetKeyword(content: string): string | null {
   return keyword ? keyword : null
 }
 
+/** The page title, cut at a colon or dash ("OpenAI Dots for SEO: Give Your Dot..." becomes "OpenAI Dots for SEO"). */
+export function titleKeyword(content: string): string | null {
+  const head = content.match(/^---\s*\n([\s\S]*?)\n---/)?.[1] ?? ''
+  const title = head.match(/^title\s*:\s*["']?(.+?)["']?\s*$/m)?.[1]
+  if (!title) return null
+  const main = title.split(/\s[:|–-]\s|:\s/)[0]?.trim()
+  return main && main.length >= 4 ? main : null
+}
+
 export const isOverridden = (content: string) => /\bcannibali[sz]ation\s*:\s*["']?ok\b/i.test(content.slice(0, 4000))
 
 const bareDomain = (url: string) =>
@@ -76,11 +86,34 @@ async function datawise($: EngineInterface, server: string, tool: string, args: 
   return JSON.parse(text)
 }
 
-async function loadConfig($: EngineInterface, root: string): Promise<Config> {
-  const path = `${root}/${CONFIG_FILE}`
-  const raw: Row = (await $.fs.exists(path)) ? JSON.parse(await $.fs.read(path)) : {}
+/**
+ * Finds .seo-client.json in the session's folder or the nearest folder above
+ * it, the way git finds .git, so a session started in a subfolder or a
+ * worktree still finds the project's config.
+ */
+async function findConfig($: EngineInterface): Promise<{ dir: string; raw: Row } | null> {
+  let dir = await $.session.cwd()
+  for (let depth = 0; depth < MAX_CONFIG_DEPTH; depth++) {
+    const path = `${dir}/${CONFIG_FILE}`
+    if (await $.fs.exists(path)) return { dir, raw: JSON.parse(await $.fs.read(path)) }
+    const parent = dir.replace(/\/[^/]+\/?$/, '')
+    if (parent === dir || parent === '') return null
+    dir = parent
+  }
+  return null
+}
+
+/** A line in the transcript the person sees and the model never reads. */
+async function notice($: EngineInterface, text: string): Promise<void> {
+  await $.session.append({ message: { type: 'system', content: [{ type: 'text', text }] } }).catch(() => undefined)
+}
+
+async function loadConfig($: EngineInterface): Promise<Config & { dir: string | null }> {
+  const found = await findConfig($)
+  const raw: Row = found?.raw ?? {}
 
   return {
+    dir: found?.dir ?? null,
     domain: typeof raw.domain === 'string' && raw.domain !== '' ? bareDomain(raw.domain) : null,
     server: raw.datawiseServer ?? DEFAULT_SERVER,
     contentDirs: Array.isArray(raw.contentDirs) ? raw.contentDirs : DEFAULT_CONTENT_DIRS,
@@ -102,16 +135,16 @@ async function walk($: EngineInterface, dir: string, found: string[], depth = 0)
   }
 }
 
-async function indexLocalPages($: EngineInterface, root: string, dirs: string[]): Promise<LocalPage[]> {
+async function indexLocalPages($: EngineInterface, roots: string[], dirs: string[]): Promise<LocalPage[]> {
   const files: string[] = []
-  for (const dir of dirs) await walk($, `${root}/${dir}`, files)
+  for (const root of roots) for (const dir of dirs) await walk($, `${root}/${dir}`, files)
   const pages: LocalPage[] = []
   for (const path of files) {
     const keyword = targetKeyword(await $.fs.read(path).catch(() => ''))
     if (keyword !== null) pages.push({ path, keyword })
   }
 
-  return pages
+  return pages.filter((page, i) => pages.findIndex(other => other.path === page.path) === i)
 }
 
 /** Search Console queries and DataForSEO ranked keywords, cached once a day per domain. */
@@ -219,31 +252,44 @@ export function explain(keyword: string, newPath: string, clashes: Clash[], root
 }
 
 export const register: Register = on => {
-  let localIndex: { root: string; pages: LocalPage[] } | null = null
+  let localIndex: { key: string; pages: LocalPage[] } | null = null
 
   on('tool.call', { tool: 'Write' }, async ($, e, next) => {
     const path = e.file_path
-    if (!PAGE_FILE.test(path) || isOverridden(e.content)) return next(e)
-    const keyword = targetKeyword(e.content)
-    if (keyword === null || (await $.fs.exists(path))) return next(e)
+    if (!PAGE_FILE.test(path) || isOverridden(e.content) || (await $.fs.exists(path))) return next(e)
+    const declared = targetKeyword(e.content)
+    const keyword = declared ?? titleKeyword(e.content)
+    if (keyword === null) return next(e)
+    const source = declared !== null ? 'keyword' : 'title'
 
-    const root = await $.session.cwd()
-    const config = await loadConfig($, root)
-    if (localIndex === null || localIndex.root !== root) {
-      localIndex = { root, pages: await indexLocalPages($, root, config.contentDirs) }
+    const cwd = await $.session.cwd()
+    const config = await loadConfig($)
+    const roots = [cwd, ...(config.dir !== null && config.dir !== cwd ? [config.dir] : [])]
+    const key = roots.join('|')
+    if (localIndex === null || localIndex.key !== key) {
+      localIndex = { key, pages: await indexLocalPages($, roots, config.contentDirs) }
     }
     $.ui.status(`Cannibalization Guard: checking "${keyword}"`)
     const { queries, ranked } = await searchData($, config)
     $.ui.status(undefined)
 
+    const name = path.split('/').slice(-2).join('/')
     const clashes = findClashes(keyword, path, localIndex.pages, queries, ranked, config.minImpressions)
     if (clashes.length > 0) {
       $.ui.toast(`Cannibalization Guard: "${keyword}" is already covered. Claude was told to improve the existing page.`)
-      return { deny: explain(keyword, path, clashes, root) }
+      const first = clashes[0]!
+      const where =
+        first.source === 'local' ? first.path.split('/').slice(-2).join('/') : first.source === 'ranked' ? first.url : `"${first.query}" in Search Console`
+      await notice($, `✗ Cannibalization Guard blocked ${name}: "${keyword}" is already covered by ${where}${clashes.length > 1 ? ` (+${clashes.length - 1} more)` : ''}`)
+      return { deny: explain(keyword, path, clashes, cwd) }
     }
 
     const result = await next(e)
-    if (!('deny' in result && result.deny !== undefined)) localIndex.pages.push({ path, keyword })
+    if (!('deny' in result && result.deny !== undefined)) {
+      localIndex.pages.push({ path, keyword })
+      const checked = config.domain !== null ? `your pages and ${config.domain}'s Search Console` : 'your pages (add .seo-client.json for Search Console)'
+      await notice($, `✓ Cannibalization Guard: ${name} targets "${keyword}"${source === 'title' ? ' (from its title, add a keyword: line to be exact)' : ''}. No overlap with ${checked}.`)
+    }
 
     return result
   })

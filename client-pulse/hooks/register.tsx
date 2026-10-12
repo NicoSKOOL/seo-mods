@@ -6,11 +6,31 @@ import type { Pulse, PulseStatus } from '../types'
 // The DataWise connector's name as /mcp lists it. A project can override it
 // with "datawiseServer" in .seo-client.json.
 const DEFAULT_SERVER = 'claude.ai DataWise SEO'
-const CONFIG_FILE = '.seo-client.json'
 const MAX_AGE_MS = 6 * 60 * 60 * 1000
 
 const status = atom({ plugin: 'client-pulse', key: 'status' } as const, { kind: 'idle' } as PulseStatus)
 const isHidden = atom({ plugin: 'client-pulse', key: 'isHidden' } as const, false)
+
+const CONFIG_FILE = '.seo-client.json'
+
+type FoundConfig = { dir: string; raw: Record<string, any> }
+
+/**
+ * Finds .seo-client.json in the session's folder or the nearest folder above
+ * it, the way git finds .git, so a session started in a subfolder or a
+ * worktree still finds the project's config.
+ */
+async function findConfig($: EngineInterface): Promise<FoundConfig | null> {
+  let dir = await $.session.cwd()
+  for (let depth = 0; depth < 12; depth++) {
+    const path = `${dir}/${CONFIG_FILE}`
+    if (await $.fs.exists(path)) return { dir, raw: JSON.parse(await $.fs.read(path)) }
+    const parent = dir.replace(/\/[^/]+\/?$/, '')
+    if (parent === dir || parent === '') return null
+    dir = parent
+  }
+  return null
+}
 
 type Config = { domain: string; server: string }
 type Row = Record<string, any>
@@ -101,12 +121,11 @@ async function datawise($: EngineInterface, server: string, tool: string, args: 
 }
 
 async function loadConfig($: EngineInterface): Promise<Config | null> {
-  const path = `${await $.session.cwd()}/${CONFIG_FILE}`
-  if (!(await $.fs.exists(path))) return null
-  const raw = JSON.parse(await $.fs.read(path))
-  if (typeof raw.domain !== 'string' || raw.domain === '') return null
+  const found = await findConfig($)
+  const domain = found?.raw.domain
+  if (typeof domain !== 'string' || domain === '') return null
 
-  return { domain: bareDomain(raw.domain), server: raw.datawiseServer ?? DEFAULT_SERVER }
+  return { domain: bareDomain(domain), server: found!.raw.datawiseServer ?? DEFAULT_SERVER }
 }
 
 async function fetchPulse($: EngineInterface, config: Config): Promise<Pulse> {

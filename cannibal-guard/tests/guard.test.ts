@@ -1,7 +1,7 @@
-import { expect, test } from 'claude-code/testing'
+import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
-import { similarity, targetKeyword } from '../hooks/register.ts'
+import { similarity, targetKeyword, titleKeyword } from '../hooks/register.ts'
 
 const ROOT = '/site'
 
@@ -28,9 +28,9 @@ const RANKED = [
   { keyword: 'teeth whitening austin tx', position: 5, search_volume: 590, url: 'https://acmedental.com/blog/whitening-guide/' },
 ]
 
-function engine(on: On, writes: string[]) {
+function engine(on: On, writes: string[], cwd = ROOT) {
   const store = new Map<string, unknown>()
-  on('session.cwd', () => ({ value: ROOT }))
+  on('session.cwd', () => ({ value: cwd }))
   on('clock.now', () => ({ value: 1_000_000 }))
   on('store.get', ($, e) => ({ value: store.get(e.key) }))
   on('store.set', ($, e) => {
@@ -112,4 +112,27 @@ test('lets a page through when the user approved it with cannibalization: ok', a
   await $.tool.call(write('/site/src/content/services/er-dentist.md', '---\nkeyword: emergency dentist austin\ncannibalization: ok\n---\nNew page'))
 
   expect(writes).toEqual(['/site/src/content/services/er-dentist.md'])
+})
+
+const notices = (session: ReturnType<typeof mock.session>) =>
+  session.appended().map(row => (row.message.content as { text: string }[])[0]?.text ?? '')
+
+test('falls back to the title when a page has no keyword line', () => {
+  expect(titleKeyword('---\ntitle: "OpenAI Dots for SEO: Give Your Dot Real SEO Data"\n---')).toBe('OpenAI Dots for SEO')
+  expect(titleKeyword('---\ntitle: Emergency Dentist Austin | Acme Dental\n---')).toBe('Emergency Dentist Austin')
+  expect(titleKeyword('no frontmatter')).toBe(null)
+})
+
+test('finds the config above a subfolder session and writes a visible verdict', async ($, on) => {
+  const writes: string[] = []
+  const session = mock.session(on)
+  engine(on, writes, '/site/marketing')
+  const blocked = await $.tool.call(write('/site/marketing/src/content/blog/er.md', '---\ntitle: "Emergency Dentist in Austin: Open Late"\n---\nBody'))
+  await $.tool.call(write('/site/marketing/src/content/blog/veneers.md', '---\nkeyword: porcelain veneers austin\n---\nBody'))
+
+  expect('deny' in blocked ? blocked.deny : '').toMatch(/emergency-dentist\.md/)
+  expect(writes).toEqual(['/site/marketing/src/content/blog/veneers.md'])
+  const lines = notices(session)
+  expect(lines[0]).toMatch(/^✗ Cannibalization Guard blocked blog\/er\.md/)
+  expect(lines[1]).toMatch(/^✓ Cannibalization Guard: blog\/veneers\.md targets "porcelain veneers austin"\. No overlap with your pages and acmedental\.com/)
 })

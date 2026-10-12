@@ -15,9 +15,30 @@ const MAX_BLOCKS_PER_FILE = 2
 
 type Config = SlopOptions & { threshold: number; minTells: number; mode: 'block' | 'warn'; contentDirs: string[] }
 
-async function loadConfig($: EngineInterface, root: string): Promise<Config> {
-  const path = `${root}/${CONFIG_FILE}`
-  const file = (await $.fs.exists(path)) ? JSON.parse(await $.fs.read(path)) : {}
+/**
+ * Finds .seo-client.json in the session's folder or the nearest folder above
+ * it, the way git finds .git, so a session started in a subfolder or a
+ * worktree still finds the project's config.
+ */
+async function findConfig($: EngineInterface): Promise<Record<string, any>> {
+  let dir = await $.session.cwd()
+  for (let depth = 0; depth < 12; depth++) {
+    const path = `${dir}/${CONFIG_FILE}`
+    if (await $.fs.exists(path)) return JSON.parse(await $.fs.read(path))
+    const parent = dir.replace(/\/[^/]+\/?$/, '')
+    if (parent === dir || parent === '') return {}
+    dir = parent
+  }
+  return {}
+}
+
+/** A line in the transcript the person sees and the model never reads. */
+async function notice($: EngineInterface, text: string): Promise<void> {
+  await $.session.append({ message: { type: 'system', content: [{ type: 'text', text }] } }).catch(() => undefined)
+}
+
+async function loadConfig($: EngineInterface): Promise<Config> {
+  const file = await findConfig($)
   const raw = file.slop ?? {}
 
   return {
@@ -51,15 +72,30 @@ export const register: Register = on => {
     if (!PAGE_FILE.test(path) || isOverridden(text)) return next(e)
 
     const root = await $.session.cwd()
-    const config = await loadConfig($, root).catch(() => null)
+    const config = await loadConfig($).catch(() => null)
     if (config === null || !isWebCopy(path, root, config.contentDirs)) return next(e)
     const report = scan(text, path, config)
     const name = path.split('/').slice(-2).join('/')
 
+    const lang = report.lang === 'es' ? 'Spanish' : 'English'
+    const tells = (limit: number) =>
+      report.hits
+        .flatMap(hit => hit.phrases ?? [])
+        .slice(0, limit)
+        .map(phrase => `"${phrase}"`)
+        .join(', ')
+
     if (verdict(report, config.threshold, config.minTells) === 'pass') {
-      blocks.delete(path)
+      const hadBlocks = blocks.delete(path)
       $.ui.status(`Slop Filter: ${name} ${report.score}/100 clean`)
-      return next(e)
+      const result = await next(e)
+      // A whole page written, or a page that was blocked and is now fixed, gets a
+      // line in the transcript; small edits only update the status line.
+      if ((e.tool === 'Write' || hadBlocks) && !('deny' in result && result.deny !== undefined)) {
+        const minor = report.hits.length > 0 ? ` Minor: ${tells(3)}.` : ''
+        await notice($, `✓ Slop Filter: ${name} scored ${report.score}/100${hadBlocks ? ' after the rewrite' : ''} (${report.words.toLocaleString('en-US')} words, ${lang}).${minor}`)
+      }
+      return result
     }
 
     const count = (blocks.get(path) ?? 0) + 1
@@ -68,12 +104,14 @@ export const register: Register = on => {
       $.ui.status(`Slop Filter: ${name} ${report.score}/100 (written with a warning)`)
       const result = await next(e)
       if ('deny' in result && result.deny !== undefined) return result
+      await notice($, `! Slop Filter: ${name} written with a warning at ${report.score}/100: ${tells(4)}`)
       return { ...result, context: [...(result.context ?? []), message.replace('stopped this write to', 'flagged')] }
     }
 
     blocks.set(path, count)
     $.ui.status(`Slop Filter: ${name} ${report.score}/100 blocked`)
     $.ui.toast(`Slop Filter blocked ${name}: score ${report.score}/100, ${report.hits.length} tells. Claude is rewriting it.`)
+    await notice($, `✗ Slop Filter blocked ${name} at ${report.score}/100: ${tells(5)}${report.hard.length > 0 ? ' (always blocked)' : ''}. Claude is rewriting it.`)
 
     return { deny: message }
   })

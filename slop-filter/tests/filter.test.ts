@@ -1,4 +1,4 @@
-import { expect, test } from 'claude-code/testing'
+import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
 import { isWebCopy } from '../hooks/register.ts'
@@ -142,4 +142,20 @@ test('warn mode writes the page and only flags it', async ($, on) => {
   await $.tool.call(write('/site/src/content/emergency.md', SLOP))
 
   expect(writes).toEqual(['/site/src/content/emergency.md'])
+})
+
+test('shows a line in the transcript for whole pages and blocks, not for small clean edits', async ($, on) => {
+  const writes: string[] = []
+  const session = mock.session(on)
+  engine(on, writes)
+  await $.tool.call(write('/site/src/content/clean.md', CLEAN))
+  await $.tool.call(write('/site/src/content/sloppy.md', SLOP))
+  await $.tool.call({ tool: 'Edit', file_path: '/site/src/content/clean.md', old_string: 'a', new_string: 'We open at 8 am.' } as never)
+  await $.tool.call(write('/site/src/content/sloppy.md', CLEAN))
+  const lines = session.appended().map(row => (row.message.content as { text: string }[])[0]?.text ?? '')
+
+  expect(lines).toHaveLength(3)
+  expect(lines[0]).toMatch(/^✓ Slop Filter: content\/clean\.md scored 100\/100/)
+  expect(lines[1]).toMatch(/^✗ Slop Filter blocked content\/sloppy\.md at \d+\/100: "/)
+  expect(lines[2]).toMatch(/^✓ Slop Filter: content\/sloppy\.md scored 100\/100 after the rewrite/)
 })
