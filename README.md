@@ -18,7 +18,7 @@ All you need is **Claude Code** and **DataWise SEO**.
   - Claude Code: `claude mcp add --transport http datawise https://mcp.datawiseseo.com/mcp`
 - **Search Console connected inside DataWise** for the site you work on. Rank tracking and AI visibility projects in DataWise add more numbers to Client Pulse, but they're optional.
 
-Nothing else: no API keys to paste, and no separate DataForSEO account (the "which URL already ranks" lookup runs through DataWise, whose market data comes from [DataForSEO](https://app.dataforseo.com/?aff=182182)). The **Slop Filter** needs no data at all and works on its own.
+Nothing else: no API keys to paste, and no separate DataForSEO account (the "which URL already ranks" lookup runs through DataWise, whose market data comes from [DataForSEO](https://app.dataforseo.com/?aff=781fd796-48e7-4b81-a3d0-b4489fef613f)). The **Slop Filter** needs no data at all and works on its own.
 
 If DataWise isn't connected, the mods say so instead of failing silently: Client Pulse shows how to connect it, and the Guard still checks your own pages and notes that Search Console wasn't checked.
 
